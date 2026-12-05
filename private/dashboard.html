@@ -94,6 +94,11 @@
     .mode-btn:hover  { color:var(--text); }
     .mode-btn.active { background:var(--gold); color:var(--bg-dark); }
     .mode-note { color:var(--muted); font-size:0.75rem; margin:0 0 14px 4px; }
+    .toggle-row { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-bottom:14px; }
+    .toggle-row .mode-toggle { margin-bottom:0; }
+    .mode-toggle[hidden] { display:none; }
+    .period-toggle .mode-btn { padding:7px 14px; }
+    .mode-btn:disabled { opacity:0.45; cursor:not-allowed; }
 
     /* ── STATS ───────────────────────────────────────────────────────── */
     .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(185px,1fr)); gap:16px; margin-bottom:24px; }
@@ -201,9 +206,16 @@
 
   <main class="body">
 
-    <div class="mode-toggle" role="group" aria-label="Map data source">
-      <button type="button" class="mode-btn active" onclick="setMode('coverage',this)">Resource Coverage</button>
-      <button type="button" class="mode-btn" onclick="setMode('demand',this)">SMS Demand</button>
+    <div class="toggle-row">
+      <div class="mode-toggle" role="group" aria-label="Map data source">
+        <button type="button" class="mode-btn active" onclick="setMode('coverage',this)">Resource Coverage</button>
+        <button type="button" class="mode-btn" onclick="setMode('demand',this)">SMS Demand</button>
+      </div>
+      <!-- SMS Demand only: which time window the map, lists and cards count. -->
+      <div class="mode-toggle period-toggle" id="period-toggle" role="group" aria-label="Time period" hidden>
+        <button type="button" class="mode-btn active" id="period-week" onclick="setPeriod('week')">Last 7 days</button>
+        <button type="button" class="mode-btn" id="period-all" onclick="setPeriod('all')">All time</button>
+      </div>
     </div>
     <div class="mode-note" id="mode-note"></div>
 
@@ -237,7 +249,7 @@
         <div class="stat-note" id="s-hot-note"></div>
       </div>
       <div class="stat" style="--accent:#22C55E">
-        <div class="stat-lbl">Texts This Week</div>
+        <div class="stat-lbl" id="s-texts-lbl">Texts This Week</div>
         <div class="stat-val" id="s-texts">—</div>
         <div class="stat-note" id="s-texts-note">anonymous SMS demand</div>
       </div>
@@ -438,23 +450,59 @@ var DEMAND        = null;              // raw payload
 var DEMAND_ZIP    = {};                // zip -> total texts
 var DEMAND_ZIPCAT = {};                // zip -> { shelters, food, cooling, pets }
 var DEMAND_CAT    = {};                // chart key -> texts
+var DEMAND_ACTIVE = null;              // { texts, people } for the window in view
 var SMS_CAT_MAP   = { SHELTER:'shelters', FOOD:'food', COOL:'cooling', PET:'pets' };
+
+/* Time window for SMS Demand. "Last 7 days" (today plus the 6 before) shows
+   what's happening now; "All time" is the running total. The three maps above
+   always hold whichever window is selected, so the map, ZIP list, category
+   chart and popups follow the switch without knowing about it. */
+var demandPeriod  = 'week';            // 'week' | 'all'
+var DEMAND_SETS   = { week:null, all:null };
+
+function buildDemandSet(src) {
+  var set = { zip:{}, zipcat:{}, cat:{}, texts:0, people:0 };
+  CATS.forEach(function(c) { set.cat[c.key] = 0; });
+  if (!src) return set;
+  (src.by_zip || []).forEach(function(r) { set.zip[r.zip] = r.texts; });
+  (src.by_category || []).forEach(function(r) {
+    var k = SMS_CAT_MAP[r.category];
+    if (k) set.cat[k] = (set.cat[k] || 0) + r.texts;
+  });
+  (src.by_zip_category || []).forEach(function(r) {
+    var k = SMS_CAT_MAP[r.category]; if (!k) return;
+    if (!set.zipcat[r.zip]) set.zipcat[r.zip] = { shelters:0, food:0, cooling:0, pets:0 };
+    set.zipcat[r.zip][k] += r.texts;
+  });
+  set.texts  = src.texts  || 0;
+  set.people = src.people || 0;
+  return set;
+}
 
 function ingestActivity(d) {
   DEMAND = d || null;
-  DEMAND_ZIP = {}; DEMAND_ZIPCAT = {}; DEMAND_CAT = {};
-  CATS.forEach(function(c) { DEMAND_CAT[c.key] = 0; });
-  if (!d) return;
-  (d.by_zip || []).forEach(function(r) { DEMAND_ZIP[r.zip] = r.texts; });
-  (d.by_category || []).forEach(function(r) {
-    var k = SMS_CAT_MAP[r.category];
-    if (k) DEMAND_CAT[k] = (DEMAND_CAT[k] || 0) + r.texts;
-  });
-  (d.by_zip_category || []).forEach(function(r) {
-    var k = SMS_CAT_MAP[r.category]; if (!k) return;
-    if (!DEMAND_ZIPCAT[r.zip]) DEMAND_ZIPCAT[r.zip] = { shelters:0, food:0, cooling:0, pets:0 };
-    DEMAND_ZIPCAT[r.zip][k] += r.texts;
-  });
+  var t = (d && d.totals) || {};
+  DEMAND_SETS.all = buildDemandSet(d ? {
+    by_zip:d.by_zip, by_category:d.by_category, by_zip_category:d.by_zip_category,
+    texts:t.all_time, people:t.people_all_time
+  } : null);
+  DEMAND_SETS.week = (d && d.last_7_days) ? buildDemandSet(d.last_7_days) : null;
+  if (!DEMAND_SETS.week) demandPeriod = 'all';   // feed without the 7-day block
+  useDemandSet();
+}
+
+function useDemandSet() {
+  var set = DEMAND_SETS[demandPeriod] || DEMAND_SETS.all || buildDemandSet(null);
+  DEMAND_ZIP = set.zip; DEMAND_ZIPCAT = set.zipcat; DEMAND_CAT = set.cat;
+  DEMAND_ACTIVE = set;
+}
+
+function setPeriod(p) {
+  if (p === 'week' && !DEMAND_SETS.week) return;
+  demandPeriod = p;
+  useDemandSet();
+  applyModeChrome();
+  refresh();
 }
 
 function loadActivity() {
@@ -476,12 +524,19 @@ function setMode(mode, btn) {
    rural/mobile strips, Metro view reset — is untouched by the toggle. */
 function applyModeChrome() {
   var demand = viewMode === 'demand';
+  var week   = demandPeriod === 'week';
   var note = document.getElementById('mode-note');
+  var pt = document.getElementById('period-toggle');
+  pt.hidden = !demand;
+  document.getElementById('period-week').classList.toggle('active', week);
+  document.getElementById('period-all').classList.toggle('active', !week);
+  document.getElementById('period-week').disabled = !!DEMAND && !DEMAND_SETS.week;
   if (demand) {
     var stale = DEMAND && DEMAND.unavailable;
     note.textContent = stale
       ? 'SMS demand unavailable (' + DEMAND.unavailable + ') — showing zero.'
-      : 'Marker size = anonymous text volume per ZIP. No phone numbers are stored or shown.';
+      : (week ? 'Last 7 days' : 'All time') +
+        ' · Marker size = anonymous texts per ZIP. No phone numbers are stored or shown.';
   } else {
     note.textContent = 'Marker size = resources in the HOPE 702 database per ZIP.';
   }
@@ -495,7 +550,9 @@ function applyModeChrome() {
     ? 'Demand by Category — texts'
     : 'Resources by Category';
   document.getElementById('s-hot-lbl').textContent   = demand ? 'Highest Demand' : 'Highest Coverage';
-  document.getElementById('s-total-lbl').textContent = demand ? 'Total Texts'    : 'Total Resources';
+  document.getElementById('s-total-lbl').textContent = demand
+    ? (week ? 'Texts · Last 7 Days' : 'Texts · All Time') : 'Total Resources';
+  document.getElementById('s-texts-lbl').textContent = demand ? 'People Texting' : 'Texts This Week';
   document.getElementById('s-top-lbl').textContent   = demand ? 'Top Need'       : 'Top Resource';
 }
 
@@ -611,30 +668,54 @@ function updateStats(counts, total) {
   var demand = viewMode === 'demand';
   var noun   = demand ? 'texts' : 'resources';
 
-  document.getElementById('s-total').textContent = total;
-  if (currentFilter === 'all') {
-    document.getElementById('s-total-note').textContent = demand
-      ? 'texts logged across Clark County' : 'resources across Clark County';
+  var cat = CATS.find(function(c) { return c.key === currentFilter; });
+  if (demand) {
+    /* Every text in the window, not just the ones that named a ZIP — the map
+       can only place texts with a ZIP, so that count is the note. */
+    var set = DEMAND_ACTIVE || { texts:0 };
+    var shown = currentFilter === 'all' ? set.texts : (DEMAND_CAT[currentFilter] || 0);
+    document.getElementById('s-total').textContent = shown;
+    document.getElementById('s-total-note').textContent =
+      (currentFilter === 'all' ? '' : cat.label + ' texts · ') + total + ' with a Clark County ZIP';
   } else {
-    var cat = CATS.find(function(c) { return c.key === currentFilter; });
-    document.getElementById('s-total-note').textContent = demand
-      ? cat.label + ' texts logged' : cat.label + ' locations in database';
+    document.getElementById('s-total').textContent = total;
+    document.getElementById('s-total-note').textContent = currentFilter === 'all'
+      ? 'resources across Clark County' : cat.label + ' locations in database';
   }
   var active = ZIP_DATA.filter(function(d) { return counts[d.zip] > 0; }).length;
   document.getElementById('s-zips').textContent = active;
 
   var catTotals = catTotalsFor(demand);
   var topCat = CATS.reduce(function(best,c) { return catTotals[c.key] > catTotals[best.key] ? c : best; });
-  document.getElementById('s-top-res').textContent     = topCat.icon + ' ' + topCat.label;
-  document.getElementById('s-top-res-note').textContent =
-    catTotals[topCat.key] + (demand ? ' texts' : ' locations');
+  if (catTotals[topCat.key] > 0) {
+    document.getElementById('s-top-res').textContent     = topCat.icon + ' ' + topCat.label;
+    document.getElementById('s-top-res-note').textContent =
+      catTotals[topCat.key] + (demand ? ' texts' : ' locations');
+  } else {                         // a quiet week: say so instead of crowning a 0
+    document.getElementById('s-top-res').textContent     = '—';
+    document.getElementById('s-top-res-note').textContent = demand ? 'no texts yet' : 'none';
+  }
 
   var hot = ZIP_DATA.slice().sort(function(a,b) { return counts[b.zip]-counts[a.zip]; })[0];
-  document.getElementById('s-hot-zip').textContent  = hot.zip;
-  document.getElementById('s-hot-note').textContent = hot.nbhd + ' · ' + counts[hot.zip] + ' ' + noun;
+  if (counts[hot.zip] > 0) {
+    document.getElementById('s-hot-zip').textContent  = hot.zip;
+    document.getElementById('s-hot-note').textContent = hot.nbhd + ' · ' + counts[hot.zip] + ' ' + noun;
+  } else {
+    document.getElementById('s-hot-zip').textContent  = '—';
+    document.getElementById('s-hot-note').textContent = demand ? 'no texts with a ZIP yet' : 'none';
+  }
 
   /* Texts-this-week card is demand data in both modes — it is the standing
      signal, not a view of whatever the toggle happens to be showing. */
+  if (demand) {
+    /* In demand mode the first card already counts texts, so this one counts
+       people: distinct texters in the window, from the anonymous digest. */
+    document.getElementById('s-texts').textContent = DEMAND_ACTIVE ? DEMAND_ACTIVE.people : 0;
+    document.getElementById('s-texts-note').textContent = (DEMAND && DEMAND.unavailable)
+      ? 'demand feed unavailable'
+      : 'distinct texters · ' + (demandPeriod === 'week' ? 'last 7 days' : 'all time') + ' · anonymous';
+    return;
+  }
   var wk = DEMAND && DEMAND.totals ? DEMAND.totals.this_week : 0;
   document.getElementById('s-texts').textContent = wk;
   document.getElementById('s-texts-note').textContent =
@@ -764,7 +845,9 @@ function _popupHtml(d, cnt) {
   return '<div class="pp-zip">' + d.zip + '</div>' +
          '<div class="pp-nbhd">' + d.nbhd + '</div>' +
          '<div class="pp-count">' + cnt + ' ' + unit + '</div>' +
-         '<div class="pp-sub">' + lbl + (demand ? ' · anonymous' : '') + '</div>' + rows;
+         '<div class="pp-sub">' + lbl + (demand
+           ? ' · ' + (demandPeriod === 'week' ? 'last 7 days' : 'all time') + ' · anonymous'
+           : '') + '</div>' + rows;
 }
 
 /* ── ZIP progress bar list — top 10 by default, expandable ──────────────── */
